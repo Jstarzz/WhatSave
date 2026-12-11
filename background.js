@@ -139,6 +139,25 @@ async function loadSeen() {
   return seenCache;
 }
 
+// The seen list can hold hundreds of thousands of keys, and storing it means
+// serialising the whole array. Several adds that arrive while a write is
+// running are folded into the next single write instead of one each.
+let seenWriteQueued = null;
+let seenWriteRunning = Promise.resolve();
+
+function persistSeen() {
+  if (!seenWriteQueued) {
+    // catch() first so one failed write does not block every later one.
+    seenWriteQueued = seenWriteRunning.catch(() => {}).then(async () => {
+      seenWriteQueued = null;
+      const snapshot = [...seenCache];
+      seenWriteRunning = storage.set({ [KEY_SEEN]: snapshot });
+      await seenWriteRunning;
+    });
+  }
+  return seenWriteQueued;
+}
+
 function sanitizeKeys(keys) {
   return Array.isArray(keys)
     ? keys.filter(k => typeof k === 'string' && k.length > 0 && k.length < 300)
@@ -169,27 +188,34 @@ const rpcHandlers = {
     return { keys: sanitizeKeys(keys).filter(k => seen.has(k)) };
   },
 
-  'seen:add'({ keys }) {
-    return exclusive(async () => {
+  async 'seen:add'({ keys }) {
+    const added = await exclusive(async () => {
       const seen = await loadSeen();
+      let changed = false;
       for (const k of sanitizeKeys(keys)) {
         // Re-insert so the most recent keys survive trimming.
-        seen.delete(k);
+        if (seen.delete(k) === false) changed = true;
         seen.add(k);
       }
       if (seen.size > SEEN_LIMIT) {
         const drop = seen.size - SEEN_LIMIT;
         let i = 0;
         for (const k of seen) { if (i++ >= drop) break; seen.delete(k); }
+        changed = true;
       }
-      await storage.set({ [KEY_SEEN]: [...seen] });
-      return { size: seen.size };
+      return changed;
     });
+    // Resolve once the keys are on disk, without holding the storage lock
+    // (and every other request) for the length of a large write.
+    if (added) await persistSeen();
+    return { size: seenCache.size };
   },
 
   'seen:clear'() {
     return exclusive(async () => {
       seenCache = new Set();
+      await (seenWriteQueued || Promise.resolve()).catch(() => {});
+      await seenWriteRunning.catch(() => {});
       await storage.remove(KEY_SEEN);
       return {};
     });

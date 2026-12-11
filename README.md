@@ -91,6 +91,12 @@ Firefox (128 or newer):
 Then open [web.whatsapp.com](https://web.whatsapp.com), log in, and click
 the extension icon.
 
+## Tests
+
+`npm test` runs the unit tests (Node 20+, no dependencies to install). CI
+runs them on every pull request along with a syntax check, and uploads the
+store package as a build artifact.
+
 ## Packaging a release
 
 The same folder is the build. Bump `version` in `manifest.json`, then zip

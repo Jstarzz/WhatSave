@@ -65,20 +65,22 @@ function bindPrefPersistence() {
 
 bindPrefPersistence();
 
+// Lines are kept in an array and painted at most once per frame. The old
+// version re-split the whole log text on every line, which got slow during
+// a big batch that logs hundreds of lines a second.
+const LOG_MAX_LINES = 500;
+const logLines = [];
+let logFrame = 0;
+
 function log(msg) {
-  const line = `[${new Date().toLocaleTimeString()}] ${msg}`;
-  logEl.textContent = (logEl.textContent + '\n' + line).trim();
-
-  // Bound the log buffer so a very large batch (hundreds of files) never
-  // turns the <pre> into a multi thousand line DOM node that slows the
-  // popup down.
-  const lines = logEl.textContent.split('\n');
-  const MAX_LINES = 500;
-  if (lines.length > MAX_LINES) {
-    logEl.textContent = lines.slice(lines.length - MAX_LINES).join('\n');
-  }
-
-  logEl.scrollTop = logEl.scrollHeight;
+  logLines.push(`[${new Date().toLocaleTimeString()}] ${msg}`);
+  if (logLines.length > LOG_MAX_LINES) logLines.splice(0, logLines.length - LOG_MAX_LINES);
+  if (logFrame) return;
+  logFrame = requestAnimationFrame(() => {
+    logFrame = 0;
+    logEl.textContent = logLines.join('\n');
+    logEl.scrollTop = logEl.scrollHeight;
+  });
 }
 
 function getSelectedChatIds() {
@@ -144,7 +146,23 @@ function waitForTabComplete(tabId, timeoutMs = 20000) {
   });
 }
 
+// Tabs whose page scripts were confirmed current during this popup session.
+// The check costs several executeScript round trips, so it runs once per tab
+// rather than before every command.
+const injectedTabs = new Set();
+// A reload or navigation wipes the page scripts, so check that tab again.
+chrome.tabs.onUpdated?.addListener((tabId, info) => {
+  if (info.status === 'loading') injectedTabs.delete(tabId);
+});
+
 async function ensureInjected(tabId) {
+  if (injectedTabs.has(tabId)) return;
+  await injectScripts(tabId);
+  const ok = await runInMain(tabId, () => !!(window.__WAMD_APP_LOADED__ && window.__WAMD_LIB__));
+  if (ok) injectedTabs.add(tabId);
+}
+
+async function injectScripts(tabId) {
   // A tab open since before an extension update still has the previous
   // app.js in it, and app.js's own load guard means injecting again is a
   // no-op. The popup would then be sending the current command format to

@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Syntax check
+        run: |
+          for f in background.js content.js popup.js inpage/app.js inpage/lib.js; do
+            node --check "$f"
+          done
+
+      - name: Tests
+        run: npm test
+
+      - name: Build the store package
+        run: |
+          version=$(node -p "require('./manifest.json').version")
+          zip -qr "whatsave-$version.zip" manifest.json background.js content.js \
+            popup.html popup.js popup.css inpage assets icons
+          unzip -l "whatsave-$version.zip" | tail -1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whatsave-package
+          path: whatsave-*.zip
+          retention-days: 14

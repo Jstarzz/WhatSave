@@ -763,14 +763,17 @@
       // images and videos at reduced quality. Calling downloadMedia() again
       // is cheap when the full file is already present.
       await message.downloadMedia({ downloadEvenIfExpensive: true, rmrReason: 1, isUserInitiated: true });
-      await new Promise(r => setTimeout(r, 250));
 
-      let blob = await getBlobFromMessageCaches(message, id);
-      if (blob) return blob;
-
-      await new Promise(r => setTimeout(r, 400));
-      blob = await getBlobFromMessageCaches(message, id);
-      if (blob) return blob;
+      // The blob usually lands in the cache as downloadMedia() resolves.
+      // Poll briefly instead of always sleeping a fixed 650ms per file,
+      // which added minutes to large batches.
+      const deadline = Date.now() + 650;
+      for (;;) {
+        const blob = await getBlobFromMessageCaches(message, id);
+        if (blob) return blob;
+        if (Date.now() >= deadline) break;
+        await new Promise(r => setTimeout(r, 50));
+      }
 
       throw new Error(`message.downloadMedia() completed but no blob was cached for ${id}`);
     }
@@ -857,8 +860,22 @@
 
   const rpc = (op, args = {}, timeoutMs = 20000) => sendToExtension({ type: 'wa:rpc', op, args }, timeoutMs);
 
+  // FileReader encodes natively, several times faster than building a
+  // binary string in JS, and skips an extra ArrayBuffer copy.
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const url = String(reader.result || '');
+        resolve(url.slice(url.indexOf(',') + 1));
+      };
+      reader.onerror = () => reject(reader.error || new Error('could not read file'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
   async function saveViaExtension(blob, filename, mime) {
-    const base64 = LIB.bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
+    const base64 = await blobToBase64(blob);
     // background.js waits for the file to finish writing before answering.
     return sendToExtension({ type: 'wa:download', payload: { base64, filename, mime } }, 6 * 60 * 1000);
   }
@@ -1104,7 +1121,15 @@
     broadcastState();
   }
 
+  // Progress is posted at most every 150ms (plus the final count) so a
+  // batch of thousands of small files does not flood the popup with
+  // messages and re-renders.
+  const PROGRESS_INTERVAL_MS = 150;
   function reportProgress(run) {
+    const now = Date.now();
+    const finished = run.total > 0 && run.done >= run.total;
+    if (!finished && now - (run.lastProgressAt || 0) < PROGRESS_INTERVAL_MS) return;
+    run.lastProgressAt = now;
     busSend('wa:progress', { done: run.done, total: run.total, saved: run.stats.saved });
   }
 
@@ -1255,6 +1280,7 @@
 
     run.done = 0;
     run.total = work.length;
+    run.lastProgressAt = 0; // always show the new chat's starting count
     reportProgress(run);
     broadcastState();
     if (!work.length) {
