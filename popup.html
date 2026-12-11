@@ -16,6 +16,14 @@
   </header>
 
   <main>
+    <section class="section banner" id="resumeBanner" hidden>
+      <p id="resumeText">An unfinished download was found.</p>
+      <div class="row">
+        <button type="button" id="resumeJobBtn" class="btn btn-accent">Resume</button>
+        <button type="button" id="discardJobBtn" class="btn">Discard</button>
+      </div>
+    </section>
+
     <section class="section">
       <div class="section-head">
         <h2><label for="chatSelect">Chats</label></h2>
@@ -86,6 +94,27 @@
         <label class="check"><input type="checkbox" id="includeSenderName"> Add sender to filename</label>
         <label class="check"><input type="checkbox" id="useCaptionSuffix"> Add caption to filename</label>
         <label class="check"><input type="checkbox" id="deepScan"> Deep scan (slower, reaches further back)</label>
+        <label class="check"><input type="checkbox" id="skipDuplicates" checked> Skip duplicate files</label>
+        <label class="check"><input type="checkbox" id="skipSeen" checked> Skip files downloaded before</label>
+        <label class="check"><input type="checkbox" id="stampDates" checked> Add the sent date to photos (EXIF)</label>
+        <label class="check"><input type="checkbox" id="verifyFiles" checked> Verify every file after saving</label>
+      </div>
+
+      <div id="zipOptions" class="zip-options">
+        <div class="grid-2">
+          <div class="field">
+            <label for="zipPassword">ZIP password (optional)</label>
+            <input id="zipPassword" type="password" class="input" autocomplete="new-password" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label for="zipEncryption">Encryption</label>
+            <select id="zipEncryption" class="select">
+              <option value="aes" selected>AES-256</option>
+              <option value="zipcrypto">Standard (weaker)</option>
+            </select>
+          </div>
+        </div>
+        <p class="hint">AES-256 opens in 7-Zip, WinRAR, Keka and most archive apps. Standard also opens in the built-in Windows and macOS tools but is easy to crack. The password is never stored.</p>
       </div>
 
       <div class="field" style="margin-top:12px;">
@@ -100,7 +129,31 @@
     </section>
 
     <section class="section">
-      <button id="start" class="btn-primary">Download all</button>
+      <div class="actions" id="startActions">
+        <button type="button" id="start" class="btn-primary">Download all</button>
+        <button type="button" id="pickBtn" class="btn btn-tall">Pick files</button>
+      </div>
+      <div class="actions" id="runActions" hidden>
+        <button type="button" id="pauseBtn" class="btn btn-tall">Pause</button>
+        <button type="button" id="stopBtn" class="btn btn-tall btn-danger">Stop</button>
+      </div>
+      <p class="hint" id="runStatus" aria-live="polite"></p>
+    </section>
+
+    <section class="section" id="reviewSection" hidden>
+      <div class="section-head">
+        <h2 id="reviewTitle">Pick files</h2>
+        <button type="button" id="closeReviewBtn" class="btn-icon" aria-label="Close file picker">&times;</button>
+      </div>
+      <div class="review-tools">
+        <button type="button" id="selectAllBtn" class="btn-quiet">Select all</button>
+        <button type="button" id="selectNoneBtn" class="btn-quiet">Select none</button>
+        <label class="check check-small"><input type="checkbox" id="hideSeen" checked> Hide downloaded before</label>
+        <label class="check check-small"><input type="checkbox" id="hideDups" checked> Hide duplicates</label>
+      </div>
+      <div id="reviewGrid" class="review-grid" role="list"></div>
+      <button type="button" id="showMoreBtn" class="btn" hidden>Show more</button>
+      <button type="button" id="downloadSelectedBtn" class="btn-primary" style="margin-top:12px;" disabled>Download selected</button>
     </section>
 
     <section class="section">
@@ -110,6 +163,18 @@
       </div>
       <pre id="log" class="log" role="log" aria-live="polite" tabindex="0"></pre>
     </section>
+
+    <section class="section">
+      <details id="historyDetails">
+        <summary><h2>History</h2></summary>
+        <ul id="historyList" class="history"></ul>
+        <p class="hint" id="seenCount"></p>
+        <div class="row" style="margin-top:8px;">
+          <button type="button" id="clearHistoryBtn" class="btn">Clear history</button>
+          <button type="button" id="clearSeenBtn" class="btn">Forget downloaded files</button>
+        </div>
+      </details>
+    </section>
   </main>
 
   <footer class="footer">
@@ -117,6 +182,7 @@
     <a href="https://github.com/Jstarzz/WhatSave" target="_blank" rel="noopener">github.com/Jstarzz/WhatSave</a>
   </footer>
 
+  <script src="inpage/lib.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

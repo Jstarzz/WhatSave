@@ -1,11 +1,18 @@
 // inpage/app.js: runs in the WhatsApp Web page's MAIN world (via WPP / wa-js).
-// Finds media messages in a chat, downloads their blobs, and hands them off
-// to the extension (background.js) to save via chrome.downloads.
+// Finds media messages in a chat, downloads and verifies them, and either
+// hands each file to the extension (background.js) to save via
+// chrome.downloads or streams them into a ZIP.
 (function () {
   // Bumped whenever the popup <-> page message format changes. The popup
   // compares this against its own copy so a tab left open across an extension
   // update does not keep serving an older app.js to a newer popup.
-  const APP_VERSION = '1.2.0';
+  const APP_VERSION = '1.3.0';
+
+  // inpage/lib.js is injected first; without it nothing below can work.
+  if (!window.__WAMD_LIB__) {
+    window.postMessage({ __from: 'wamd:inpage', type: 'wa:log', message: 'WhatSave helpers did not load. Reload WhatsApp Web and try again.' }, '*');
+    return;
+  }
 
   // Guard against double injection.
   if (window.__WAMD_APP_LOADED__) {
@@ -469,7 +476,7 @@
 
   // Page backwards through chat history collecting media messages that match
   // the requested types/date range.
-  async function fetchMediaMessages({ chatId, types, from, to, estimatedBatch = 200, maxBatches = 20 }) {
+  async function fetchMediaMessages({ chatId, types, from, to, gate = null, estimatedBatch = 200, maxBatches = 20 }) {
     const out = [];
     const seenIds = new Set();
     const wanted = new Set(types || []);
@@ -489,6 +496,7 @@
     const msgTs = (m) => m?.t || m?.timestamp || 0;
 
     while (batchNo < maxBatches) {
+      if (gate?.stopped) break;
       batchNo++;
 
       const anchorSerPrev = typeof anchorId === 'string' ? anchorId : (anchorId?._serialized || '');
@@ -755,14 +763,17 @@
       // images and videos at reduced quality. Calling downloadMedia() again
       // is cheap when the full file is already present.
       await message.downloadMedia({ downloadEvenIfExpensive: true, rmrReason: 1, isUserInitiated: true });
-      await new Promise(r => setTimeout(r, 250));
 
-      let blob = await getBlobFromMessageCaches(message, id);
-      if (blob) return blob;
-
-      await new Promise(r => setTimeout(r, 400));
-      blob = await getBlobFromMessageCaches(message, id);
-      if (blob) return blob;
+      // The blob usually lands in the cache as downloadMedia() resolves.
+      // Poll briefly instead of always sleeping a fixed 650ms per file,
+      // which added minutes to large batches.
+      const deadline = Date.now() + 650;
+      for (;;) {
+        const blob = await getBlobFromMessageCaches(message, id);
+        if (blob) return blob;
+        if (Date.now() >= deadline) break;
+        await new Promise(r => setTimeout(r, 50));
+      }
 
       throw new Error(`message.downloadMedia() completed but no blob was cached for ${id}`);
     }
@@ -805,66 +816,73 @@
     return null;
   }
 
-  // --- Extension-driven download bridge -----------------------------------
-  // Sends the finished file to content.js -> background.js, which saves it
-  // via chrome.downloads.download(). Routing saves through the extension
-  // (instead of clicking an <a download> here in the page) avoids Chrome's
-  // "this site is trying to download multiple files" prompt, which only
-  // applies to page-initiated downloads, the real blocker to downloading
-  // many files in one go.
-  let downloadSeq = 0;
-  let downloadInProgress = false;
-  const pendingDownloads = new Map();
+  // --- Shared helpers from inpage/lib.js and the vendored zip.js ------------
+  const LIB = window.__WAMD_LIB__;
+  const ZIP = window.zip;
+  // WhatsApp Web's CSP blocks blob: workers, and STORE mode needs no codec
+  // anyway, so zip.js runs on the main thread.
+  if (ZIP?.configure) ZIP.configure({ useWebWorkers: false });
+
+  const BRIDGE_LIMIT_BYTES = 32 * 1024 * 1024;     // larger files are saved by the page
+  const VERIFY_MAX_BYTES = 512 * 1024 * 1024;      // hashing reads the whole file into memory
+  const ZIP_PART_LIMIT_BYTES = 1024 * 1024 * 1024; // one ZIP per ~1 GB of media
+  const JOB_FLUSH_MS = 2000;
+  const PREVIEW_THUMB_LIMIT = 3000;
+
+  // --- Extension bridge -----------------------------------------------------
+  // Requests go page -> content.js -> background.js and the answer comes back
+  // as a 'wa:rpc:ack' with the same id.
+  let rpcSeq = 0;
+  const pendingRpc = new Map();
 
   window.addEventListener('message', (ev) => {
+    if (ev.source !== window) return;
     const { data } = ev;
-    if (!data || data.__from !== 'wamd:content' || data.type !== 'wa:download:ack') return;
-    const pending = pendingDownloads.get(data.id);
+    if (!data || data.__from !== 'wamd:content' || data.type !== 'wa:rpc:ack') return;
+    const pending = pendingRpc.get(data.id);
     if (!pending) return;
-    pendingDownloads.delete(data.id);
+    pendingRpc.delete(data.id);
     clearTimeout(pending.timer);
-    pending.resolve(data.res);
+    pending.resolve(data.res || { ok: false, error: 'empty response' });
   });
 
-  function arrayBufferToBase64(buffer) {
-    const bytes = new Uint8Array(buffer);
-    const chunkSize = 0x8000;
-    let binary = '';
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
-    }
-    return btoa(binary);
-  }
-
-  function requestDownload({ arrayBuffer, filename, mime }, { timeoutMs = 60000 } = {}) {
+  function sendToExtension(message, timeoutMs) {
     return new Promise((resolve) => {
-      const id = `wamd_${Date.now()}_${++downloadSeq}`;
-      const base64 = arrayBufferToBase64(arrayBuffer);
-
+      const id = `wamd_${Date.now()}_${++rpcSeq}`;
       const timer = setTimeout(() => {
-        pendingDownloads.delete(id);
-        resolve({ ok: false, error: 'download ack timeout' });
+        pendingRpc.delete(id);
+        resolve({ ok: false, error: 'no answer from the extension' });
       }, timeoutMs);
-
-      pendingDownloads.set(id, { resolve, timer });
-
-      window.postMessage({
-        __from: 'wamd:inpage',
-        type: 'wa:download',
-        id,
-        payload: { base64, filename, mime }
-      }, '*');
+      pendingRpc.set(id, { resolve, timer });
+      window.postMessage({ __from: 'wamd:inpage', id, ...message }, '*');
     });
   }
 
-  // A whole-chat ZIP routinely runs to hundreds of megabytes. Base64 for the
-  // extension bridge inflates that by a third and has to hold it as one
-  // string, which passes the engine's maximum string length and throws
-  // "Invalid string length", losing the entire batch at the last step. Hand
-  // the blob to an anchor instead. This is a page-initiated download, but it
-  // is a single file, so Chrome's multiple-download prompt does not apply.
-  // Chrome strips directories from the download attribute, so the ZIP lands
-  // in the Downloads root rather than a subfolder.
+  const rpc = (op, args = {}, timeoutMs = 20000) => sendToExtension({ type: 'wa:rpc', op, args }, timeoutMs);
+
+  // FileReader encodes natively, several times faster than building a
+  // binary string in JS, and skips an extra ArrayBuffer copy.
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const url = String(reader.result || '');
+        resolve(url.slice(url.indexOf(',') + 1));
+      };
+      reader.onerror = () => reject(reader.error || new Error('could not read file'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function saveViaExtension(blob, filename, mime) {
+    const base64 = await blobToBase64(blob);
+    // background.js waits for the file to finish writing before answering.
+    return sendToExtension({ type: 'wa:download', payload: { base64, filename, mime } }, 6 * 60 * 1000);
+  }
+
+  // Single large files (a ZIP, or one media file too big for the extension
+  // message channel) are saved by the page instead. Chrome strips folders
+  // from the download attribute, so these land in the Downloads root.
   function saveBlobFromPage(blob, filename) {
     const url = URL.createObjectURL(blob);
     try {
@@ -879,300 +897,827 @@
     } catch (e) {
       return { ok: false, error: String(e?.message || e) };
     } finally {
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      setTimeout(() => URL.revokeObjectURL(url), 120000);
     }
   }
 
-  async function postDownload({ arrayBuffer, filename, mime }) {
+  // --- Message helpers --------------------------------------------------------
+  const msgIdOf = (m) => {
+    const v = m?.id?._serialized ?? m?.id;
+    return typeof v === 'string' ? v : '';
+  };
+  const kindOf = (m) => (m?.type || m?.mediaType || '').toLowerCase();
+  const tsOf = (m) => m?.t || m?.timestamp || 0;
+
+  function filehashOf(m) {
+    const md = m?.mediaData || m?._mediaData;
+    const h = md?.filehash || m?.filehash || '';
+    return typeof h === 'string' ? h : '';
+  }
+
+  // Identifies a file across runs. The content hash also catches the same
+  // file forwarded into several chats; the message id is the fallback.
+  function seenKeyOf(m) {
+    const h = filehashOf(m);
+    return h ? `h:${LIB.normalizeBase64(h)}` : `m:${msgIdOf(m)}`;
+  }
+
+  function declaredSizeOf(m) {
+    const md = m?.mediaData || m?._mediaData;
+    const n = Number(m?.size || md?.size || 0);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function originalNameOf(m) {
+    return m?.filename || m?.fileName || m?.title || '';
+  }
+
+  // Image and video messages carry a small base64 JPEG thumbnail in `body`.
+  function thumbnailOf(m) {
+    const kind = kindOf(m);
+    if (kind !== 'image' && kind !== 'video') return '';
+    const b = m?.body;
+    if (typeof b === 'string' && b.length < 80000 && b.startsWith('/9j/')) return `data:image/jpeg;base64,${b}`;
+    return '';
+  }
+
+  function captionOf(m) {
+    const c = m?.caption;
+    return typeof c === 'string' ? c : '';
+  }
+
+  async function getMessageByIdSafe(id) {
     try {
-      const res = await requestDownload({ arrayBuffer, filename, mime });
-      if (res?.ok) return { ok: true };
-      log(`Save failed: ${filename}, ${res?.error || 'unknown error'}`);
-      return { ok: false, error: res?.error || 'unknown error' };
-    } catch (e) {
-      log(`Save failed: ${filename}, ${e?.message || e}`);
-      return { ok: false, error: String(e?.message || e) };
+      const res = await window.WPP.chat.getMessageById(id);
+      return Array.isArray(res) ? res[0] || null : res || null;
+    } catch {
+      return null;
     }
   }
 
-  // --- Minimal ZIP (STORE, uncompressed) writer ---
-  const crcTable = (function () {
-    const t = new Uint32Array(256);
-    for (let i = 0; i < 256; i++) {
-      let c = i;
-      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-      t[i] = c >>> 0;
+  // --- Download + verification ----------------------------------------------
+  // Hashes the downloaded bytes and compares them with the SHA-256 WhatsApp
+  // recorded when the file was sent. A mismatch gets one fresh download; if
+  // it still differs the file is kept but reported as unverified, since
+  // dropping a file the user asked for is worse than flagging it.
+  async function downloadVerified(m, verify) {
+    const expected = filehashOf(m);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const blob = await safeDownloadBlob(m, { timeoutMs: getTimeoutForMedia(m), retries: 1 });
+      if (!blob) return { blob: null, verified: false };
+      if (!verify || !expected || blob.size > VERIFY_MAX_BYTES) return { blob, verified: false };
+
+      const actual = await LIB.sha256Base64(blob);
+      if (LIB.hashesEqual(actual, expected)) return { blob, verified: true };
+
+      if (attempt === 1) {
+        log(`Checksum mismatch for ${msgIdOf(m)}, downloading it again`);
+        const md = m?.mediaData || m?._mediaData;
+        try { if (md?.mediaBlob) md.mediaBlob = null; } catch {}
+      } else {
+        log(`Checksum still differs for ${msgIdOf(m)}, kept but marked unverified`);
+        return { blob, verified: false };
+      }
     }
-    return t;
-  })();
-
-  function crc32(buf) {
-    let crc = 0 ^ (-1);
-    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-    for (let i = 0; i < bytes.length; i++) crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[i]) & 0xFF];
-    return (crc ^ (-1)) >>> 0;
+    return { blob: null, verified: false };
   }
 
-  function strToUtf8Bytes(str) { return new TextEncoder().encode(str); }
-  function u32(n) { const a = new Uint8Array(4); new DataView(a.buffer).setUint32(0, n >>> 0, true); return a; }
-  function u16(n) { const a = new Uint8Array(2); new DataView(a.buffer).setUint16(0, n & 0xFFFF, true); return a; }
-
-  function concat(parts) {
-    let len = 0;
-    for (const p of parts) len += p.length || p.byteLength || 0;
-    const out = new Uint8Array(len);
-    let off = 0;
-    for (const p of parts) {
-      const u8 = p instanceof Uint8Array ? p : new Uint8Array(p);
-      out.set(u8, off);
-      off += u8.length;
+  async function finalizeBlob(m, blob, opts) {
+    const mime = blob.type || m.mimetype || 'application/octet-stream';
+    if (opts.behavior.stampDates && kindOf(m) === 'image' && /jpe?g/i.test(mime)) {
+      try {
+        return await LIB.stampJpegDate(blob, tsOf(m));
+      } catch (e) {
+        log(`Could not add the date to ${msgIdOf(m)}: ${e?.message || e}`);
+      }
     }
-    return out;
-  }
-
-  function writeLocalHeader(nameBytes, crc, size) {
-    return concat([
-      u32(0x04034b50), u16(20), u16(0), u16(0), u16(0), u16(0),
-      u32(crc), u32(size), u32(size), u16(nameBytes.length), u16(0), nameBytes
-    ]);
-  }
-
-  function writeCentralHeader(nameBytes, crc, size, offset) {
-    return concat([
-      u32(0x02014b50), u16(20), u16(20), u16(0), u16(0), u16(0), u16(0),
-      u32(crc), u32(size), u32(size), u16(nameBytes.length), u16(0), u16(0),
-      u16(0), u16(0), u32(0), u32(offset), nameBytes
-    ]);
-  }
-
-  function writeEOCD(count, cdSize, cdOffset) {
-    return concat([u32(0x06054b50), u16(0), u16(0), u16(count), u16(count), u32(cdSize), u32(cdOffset), u16(0)]);
-  }
-
-  async function makeZip(entries) {
-    const locals = [];
-    const centrals = [];
-    let offset = 0;
-
-    for (const e of entries) {
-      const nameBytes = strToUtf8Bytes(e.name);
-      const data = e.bytes instanceof Uint8Array ? e.bytes : new Uint8Array(e.bytes);
-      const crc = crc32(data);
-      const localRec = concat([writeLocalHeader(nameBytes, crc, data.length), data]);
-      locals.push(localRec);
-      centrals.push(writeCentralHeader(nameBytes, crc, data.length, offset));
-      offset += localRec.length;
-    }
-
-    const cd = concat(centrals);
-    const eocd = writeEOCD(entries.length, cd.length, offset);
-    return concat([...locals, cd, eocd]);
+    return blob;
   }
 
   // --- Bounded-concurrency pool ---
-  // Runs `worker` over `items` with at most `limit` in flight at once, so a
-  // "download everything" batch downloads several files in parallel instead
-  // of strictly one at a time, without spawning unbounded concurrent work.
   async function runPool(items, worker, limit) {
     const size = Math.max(1, Math.min(Number(limit) || 4, 8));
     let cursor = 0;
-    const results = new Array(items.length);
 
     async function runNext() {
       for (;;) {
         const i = cursor++;
         if (i >= items.length) return;
-        results[i] = await worker(items[i], i);
+        try {
+          await worker(items[i], i);
+        } catch (e) {
+          log(`Unexpected error on item ${i + 1}: ${e?.message || e}`);
+        }
       }
     }
 
     await Promise.all(Array.from({ length: Math.min(size, items.length) }, runNext));
-    return results;
   }
 
-  async function downloadMessages({ chatId, chatsFriendlyMap, types, from, to, naming, pack }) {
-    await ensureReady();
+  // --- Persistent queue --------------------------------------------------------
+  // The job lists every chat in the run and, once a chat has been scanned,
+  // the message ids still to save. It is written to chrome.storage (through
+  // background.js) shortly after each change, so closing the tab or browser
+  // mid-run leaves a queue the popup can resume.
+  function createJobTracker(job) {
+    const done = new Map();       // chatId -> Set of finished message ids
+    let seenToAdd = [];
+    let timer = null;
+    let flushing = Promise.resolve();
 
-    if (!chatId) {
-      log('No chat selected');
-      return { count: 0 };
+    function snapshot() {
+      return {
+        ...job,
+        updatedAt: Date.now(),
+        chats: job.chats.map(c => {
+          const finished = done.get(c.chatId);
+          return {
+            ...c,
+            pending: c.pending && finished ? c.pending.filter(([id]) => !finished.has(id)) : c.pending
+          };
+        })
+      };
     }
 
-    const concurrency = Math.max(1, Math.min(Number(pack?.concurrency) || 4, 8));
-
-    const msgs = await fetchMediaMessages({
-      chatId, types, from, to,
-      estimatedBatch: pack?.deepScan ? 1000 : 700,
-      maxBatches: pack?.deepScan ? 200 : 80
-    });
-
-    if (!msgs.length) {
-      log('No media found for the selected filters.');
-      return { count: 0 };
+    async function writeNow() {
+      clearTimeout(timer);
+      timer = null;
+      const keys = seenToAdd;
+      seenToAdd = [];
+      if (keys.length) {
+        const res = await rpc('seen:add', { keys });
+        if (!res?.ok) log(`Could not update download history: ${res?.error || 'unknown error'}`);
+      }
+      const res = await rpc('job:save', { job: snapshot() });
+      if (!res?.ok) log(`Could not save the download queue: ${res?.error || 'unknown error'}`);
     }
 
-    log(`Found ${msgs.length} media file(s). Downloading up to ${concurrency} at a time…`);
+    const flush = () => (flushing = flushing.then(writeNow, writeNow));
 
-    const chatName = chatsFriendlyMap.get(chatId) || 'Chat';
-    const chatFolder = sanitizeFilename(chatName) || 'Chat';
-    const total = msgs.length;
-    let processed = 0;
-    let saved = 0;
+    return {
+      job,
+      setPending(chatId, list) {
+        const chat = job.chats.find(c => c.chatId === chatId);
+        if (chat) chat.pending = list;
+        return flush();
+      },
+      markDone(chatId, id, seenKey) {
+        if (!done.has(chatId)) done.set(chatId, new Set());
+        done.get(chatId).add(id);
+        if (seenKey) seenToAdd.push(seenKey);
+        if (!timer) timer = setTimeout(flush, JOB_FLUSH_MS);
+      },
+      flush,
+      async clear() {
+        await flush();
+        await rpc('job:clear', { id: job.id });
+      }
+    };
+  }
 
-    const reportProgress = () => busSend('wa:progress', { done: processed, total, saved });
+  // --- Run state, pause and stop ---------------------------------------------
+  let activeRun = null;
 
-    async function prepareEntry(m, i) {
-      const index = i + 1;
-      const mid = m?.id?._serialized || m?.id || '';
-      const kind = (m.type || m.mediaType || '').toLowerCase();
-      const ts = m.t || m.timestamp || Math.floor(Date.now() / 1000);
+  function runSnapshot() {
+    if (!activeRun) return { running: false };
+    const r = activeRun;
+    return {
+      running: true,
+      phase: r.phase,
+      paused: r.gate.paused,
+      stopping: r.gate.stopped,
+      chatIndex: r.chatIndex,
+      chatCount: r.chatCount,
+      chatName: r.chatName,
+      done: r.done,
+      total: r.total,
+      stats: { ...r.stats }
+    };
+  }
 
-      let result = null;
+  function broadcastState() {
+    busSend('wa:state', { state: runSnapshot() });
+  }
 
-      if (isProbablyUnavailableByMessage(m)) {
-        log(`skip #${index}: ${mid} (${kind}), media not fully available`);
-      } else {
+  function beginRun(phase) {
+    if (activeRun) return null;
+    activeRun = {
+      phase,
+      gate: LIB.createRunGate(),
+      chatIndex: 0,
+      chatCount: 0,
+      chatName: '',
+      done: 0,
+      total: 0,
+      startedAt: Date.now(),
+      stats: { saved: 0, verified: 0, failed: 0, duplicates: 0, skippedSeen: 0, bytes: 0 }
+    };
+    broadcastState();
+    return activeRun;
+  }
+
+  function endRun() {
+    activeRun = null;
+    broadcastState();
+  }
+
+  // Progress is posted at most every 150ms (plus the final count) so a
+  // batch of thousands of small files does not flood the popup with
+  // messages and re-renders.
+  const PROGRESS_INTERVAL_MS = 150;
+  function reportProgress(run) {
+    const now = Date.now();
+    const finished = run.total > 0 && run.done >= run.total;
+    if (!finished && now - (run.lastProgressAt || 0) < PROGRESS_INTERVAL_MS) return;
+    run.lastProgressAt = now;
+    busSend('wa:progress', { done: run.done, total: run.total, saved: run.stats.saved });
+  }
+
+  // --- ZIP output ----------------------------------------------------------------
+  // Files are added to the archive one at a time as they finish downloading
+  // and zip.js streams the archive into a Blob, so the browser can keep the
+  // data out of the JavaScript heap (Chrome pages large blobs to disk). The
+  // old approach held every file plus a full copy of the archive in memory
+  // at once. Media is already compressed, so entries are stored as-is.
+  function createZipSink({ baseName, chatId, opts, run, tracker }) {
+    const password = opts.pack.zipPassword || '';
+    const writerOptions = { level: 0, useWebWorkers: false };
+    if (password) {
+      writerOptions.password = password;
+      if (opts.pack.zipEncryption === 'zipcrypto') writerOptions.zipCrypto = true;
+      else writerOptions.encryptionStrength = 3; // AES-256
+    }
+
+    let writer = null;
+    let partNo = 0;
+    let partBytes = 0;
+    let partEntries = [];
+    let names = new Set();
+    let chain = Promise.resolve();
+
+    function open() {
+      writer = new ZIP.ZipWriter(new ZIP.BlobWriter('application/zip'), writerOptions);
+      partBytes = 0;
+      partEntries = [];
+      names = new Set();
+    }
+
+    async function closePart(isLast) {
+      const entries = partEntries;
+      const w = writer;
+      writer = null;
+      if (!w) return;
+      if (!entries.length) { await w.close().catch(() => {}); return; }
+
+      partNo++;
+      const zipBlob = await w.close();
+      const zipName = isLast && partNo === 1 ? `${baseName}.zip` : `${baseName}_part${partNo}.zip`;
+
+      if (opts.behavior.verify) {
+        // Read the archive back and make sure every entry made it in.
+        let count = -1;
+        const reader = new ZIP.ZipReader(new ZIP.BlobReader(zipBlob));
         try {
-          const blob = await safeDownloadBlob(m, { timeoutMs: getTimeoutForMedia(m), retries: 1 });
-          if (!blob) {
-            // safeDownloadBlob() already logged the reason.
-          } else {
-            const arrayBuffer = await blob.arrayBuffer();
-            const mime = blob.type || m.mimetype || 'application/octet-stream';
-            const senderName = naming?.includeSenderName ? await resolveSenderName(m) : '';
-            const filename = makeFilename({
-              chatName, senderName, ts, index, mime,
-              caption: m.caption || m.body || '', extHint: '', naming, message: m, kind
-            });
-            result = { filename, mime, arrayBuffer, bytes: new Uint8Array(arrayBuffer) };
-          }
+          count = (await reader.getEntries()).length;
         } catch (e) {
-          log(`error #${index}: ${mid}, ${e?.message || e}`);
+          log(`Could not read back ${zipName}: ${e?.message || e}`);
+        } finally {
+          await reader.close().catch(() => {});
+        }
+        if (count !== entries.length) {
+          log(`${zipName} failed its check (${count} of ${entries.length} entries). Not saved; resume to try again.`);
+          run.stats.failed += entries.length;
+          return;
         }
       }
 
-      processed++;
-      reportProgress();
-      return result;
-    }
-
-    if (pack?.saveAsZip) {
-      const collected = await runPool(msgs, prepareEntry, concurrency);
-      const entries = collected.filter(Boolean).map(e => ({ name: e.filename, bytes: e.bytes }));
-
-      if (!entries.length) {
-        log('Nothing to zip. No media could be downloaded.');
-        return { count: 0, zip: true };
+      const res = saveBlobFromPage(zipBlob, zipName);
+      if (!res.ok) {
+        log(`Save failed: ${zipName}, ${res.error}`);
+        run.stats.failed += entries.length;
+        return;
       }
 
-      log(`Building ZIP with ${entries.length} file(s)…`);
-      const zipBytes = await makeZip(entries);
-      const zipName = `${chatFolder}_media.zip`;
-      const res = saveBlobFromPage(new Blob([zipBytes], { type: 'application/zip' }), zipName);
-      if (!res.ok) log(`Save failed: ${zipName}, ${res.error}`);
-      saved = res.ok ? entries.length : 0;
-      log(`Done. ${saved}/${total} file(s) zipped.`);
-      return { count: saved, zip: true };
+      for (const e of entries) {
+        run.stats.saved++;
+        run.stats.bytes += e.size;
+        if (opts.behavior.verify && e.verified) run.stats.verified++;
+        tracker.markDone(chatId, e.id, e.seenKey);
+      }
+      log(`Saved ${zipName} (${entries.length} file(s), ${LIB.formatBytes(zipBlob.size)})`);
+      await tracker.flush();
     }
 
-    await runPool(msgs, async (m, i) => {
-      const entry = await prepareEntry(m, i);
-      if (!entry) return;
+    function enqueue(fn) {
+      const next = chain.then(fn);
+      chain = next.catch(() => {});
+      return next;
+    }
 
-      const relPath = `WA Media Downloads/${chatFolder}/${entry.filename}`;
-      const ack = await postDownload({ arrayBuffer: entry.arrayBuffer, filename: relPath, mime: entry.mime });
-      if (ack?.ok) saved++;
-      reportProgress();
+    return {
+      add({ blob, name, date, id, seenKey, verified }) {
+        return enqueue(async () => {
+          try {
+            if (writer && partEntries.length && partBytes + blob.size > ZIP_PART_LIMIT_BYTES) {
+              await closePart(false);
+            }
+            if (!writer) open();
+            const entryName = LIB.uniqueName(name, names);
+            await writer.add(entryName, new ZIP.BlobReader(blob), { lastModDate: date });
+            partBytes += blob.size;
+            partEntries.push({ id, seenKey, verified, size: blob.size });
+          } catch (e) {
+            log(`Could not add ${name} to the ZIP: ${e?.message || e}`);
+            run.stats.failed++;
+          }
+        });
+      },
+      finish() {
+        return enqueue(() => closePart(true));
+      }
+    };
+  }
+
+  // --- Per-chat download ----------------------------------------------------------
+  async function downloadChat({ chat, items, opts, run, tracker, seenRun }) {
+    const { chatId, name: chatName } = chat;
+    const behavior = opts.behavior;
+
+    // Skip files saved in an earlier run, then duplicates within this run.
+    let seenBefore = new Set();
+    if (behavior.skipSeen && items.length) {
+      const res = await rpc('seen:filter', { keys: items.map(it => seenKeyOf(it.m)) });
+      if (res?.ok) seenBefore = new Set(res.keys || []);
+      else log(`Could not read download history: ${res?.error || 'unknown error'}`);
+    }
+
+    const work = [];
+    let skippedSeen = 0;
+    let duplicates = 0;
+    for (const it of items) {
+      const id = msgIdOf(it.m);
+      if (seenBefore.has(seenKeyOf(it.m))) {
+        skippedSeen++;
+        tracker.markDone(chatId, id);
+        continue;
+      }
+      const hash = filehashOf(it.m);
+      if (behavior.skipDuplicates && hash) {
+        const h = LIB.normalizeBase64(hash);
+        if (seenRun.has(h)) {
+          duplicates++;
+          tracker.markDone(chatId, id);
+          continue;
+        }
+        seenRun.add(h);
+      }
+      work.push(it);
+    }
+    run.stats.skippedSeen += skippedSeen;
+    run.stats.duplicates += duplicates;
+    if (skippedSeen) log(`Skipped ${skippedSeen} file(s) already downloaded before (turn off "Skip files downloaded before" to get them again)`);
+    if (duplicates) log(`Skipped ${duplicates} duplicate file(s)`);
+
+    run.done = 0;
+    run.total = work.length;
+    run.lastProgressAt = 0; // always show the new chat's starting count
+    reportProgress(run);
+    broadcastState();
+    if (!work.length) {
+      if (items.length) log('Nothing new to download in this chat.');
+      return;
+    }
+
+    const concurrency = Math.max(1, Math.min(Number(opts.pack.concurrency) || 4, 8));
+    log(`Downloading ${work.length} file(s), up to ${concurrency} at a time...`);
+
+    const chatFolder = sanitizeFilename(chatName) || 'Chat';
+    const zipSink = opts.pack.saveAsZip
+      ? createZipSink({ baseName: `${chatFolder}_media`, chatId, opts, run, tracker })
+      : null;
+    let warnedLarge = false;
+
+    await runPool(work, async ({ m, index }) => {
+      if (!(await run.gate.checkpoint())) return;
+
+      const id = msgIdOf(m);
+      const kind = kindOf(m);
+      const ts = tsOf(m) || Math.floor(Date.now() / 1000);
+
+      try {
+        if (isProbablyUnavailableByMessage(m)) {
+          log(`skip #${index}: ${id} (${kind}), media not available on WhatsApp's servers`);
+          run.stats.failed++;
+          tracker.markDone(chatId, id);
+          return;
+        }
+
+        const { blob: raw, verified } = await downloadVerified(m, behavior.verify);
+        if (!raw) {
+          run.stats.failed++;
+          tracker.markDone(chatId, id);
+          return;
+        }
+
+        const blob = await finalizeBlob(m, raw, opts);
+        const mime = raw.type || m.mimetype || 'application/octet-stream';
+        const senderName = opts.naming?.includeSenderName ? await resolveSenderName(m) : '';
+        const filename = makeFilename({
+          chatName, senderName, ts, index, mime,
+          caption: captionOf(m), extHint: '', naming: opts.naming, message: m, kind
+        });
+        const seenKey = seenKeyOf(m);
+
+        if (zipSink) {
+          await zipSink.add({ blob, name: filename, date: new Date(ts * 1000), id, seenKey, verified });
+          return;
+        }
+
+        let res;
+        if (blob.size > BRIDGE_LIMIT_BYTES) {
+          if (!warnedLarge) {
+            log('Files over 32 MB are saved straight to your Downloads folder, outside the chat folder.');
+            warnedLarge = true;
+          }
+          res = saveBlobFromPage(blob, filename);
+        } else {
+          res = await saveViaExtension(blob, `WA Media Downloads/${chatFolder}/${filename}`, mime);
+        }
+
+        if (res?.ok) {
+          run.stats.saved++;
+          run.stats.bytes += blob.size;
+          if (behavior.verify && verified && res.verified) run.stats.verified++;
+          tracker.markDone(chatId, id, seenKey);
+        } else {
+          // Left in the queue so a resumed run tries it again.
+          run.stats.failed++;
+          log(`Save failed: ${filename}, ${res?.error || 'unknown error'}`);
+        }
+      } finally {
+        run.done++;
+        reportProgress(run);
+      }
     }, concurrency);
 
-    log(`Done. ${saved}/${total} file(s) downloaded.`);
-    return { count: saved };
+    if (zipSink) {
+      if (run.gate.stopped) log('Stopped. Saving the files collected so far...');
+      log('Finishing ZIP...');
+      await zipSink.finish();
+    }
+  }
+
+  // --- Run orchestration --------------------------------------------------------------
+  function normalizeOpts(raw = {}) {
+    const pack = raw.pack || {};
+    const behavior = raw.behavior || {};
+    return {
+      types: Array.isArray(raw.types) ? raw.types.filter(t => typeof t === 'string') : [],
+      from: Number.isFinite(raw.from) ? raw.from : undefined,
+      to: Number.isFinite(raw.to) ? raw.to : undefined,
+      naming: raw.naming || {},
+      pack: {
+        saveAsZip: !!pack.saveAsZip,
+        deepScan: !!pack.deepScan,
+        concurrency: Math.max(1, Math.min(Number(pack.concurrency) || 4, 8)),
+        zipPassword: typeof pack.zipPassword === 'string' ? pack.zipPassword : '',
+        zipEncryption: pack.zipEncryption === 'zipcrypto' ? 'zipcrypto' : 'aes'
+      },
+      behavior: {
+        skipDuplicates: behavior.skipDuplicates !== false,
+        skipSeen: !!behavior.skipSeen,
+        stampDates: behavior.stampDates !== false,
+        verify: behavior.verify !== false
+      }
+    };
+  }
+
+  // What gets persisted: everything except the password.
+  function persistableOpts(opts) {
+    const { zipPassword, ...pack } = opts.pack;
+    return { ...opts, pack: { ...pack, encrypted: !!zipPassword } };
+  }
+
+  function scanLimits(pack) {
+    return {
+      estimatedBatch: pack.deepScan ? 1000 : 700,
+      maxBatches: pack.deepScan ? 200 : 80
+    };
+  }
+
+  // Cached result of the last "Pick files" scan, so downloading a selection
+  // reuses the message objects instead of scanning again.
+  let lastScan = null; // { byId: Map(id -> { m, index, chatId }) }
+
+  async function resolvePendingItems(pending) {
+    const items = [];
+    let missing = 0;
+    for (let i = 0; i < pending.length; i += 25) {
+      const slice = pending.slice(i, i + 25);
+      const found = await Promise.all(slice.map(async ([id, index]) => {
+        const cached = lastScan?.byId.get(id);
+        const m = cached?.m || await getMessageByIdSafe(id);
+        return m ? { m, index } : null;
+      }));
+      for (const f of found) {
+        if (f) items.push(f);
+        else missing++;
+      }
+    }
+    if (missing) log(`${missing} queued message(s) are no longer available and were skipped`);
+    return items;
+  }
+
+  async function runDownload({ job, opts }) {
+    const run = beginRun('downloading');
+    if (!run) {
+      log('A download is already running. Pause or stop it first.');
+      return null;
+    }
+
+    const tracker = createJobTracker(job);
+    const seenRun = new Set();
+    let status = 'complete';
+
+    try {
+      await ensureReady();
+      if (opts.pack.saveAsZip && !ZIP?.ZipWriter) {
+        throw new Error('The ZIP library did not load. Reload WhatsApp Web and try again.');
+      }
+      await tracker.flush();
+
+      run.chatCount = job.chats.length;
+      for (let i = 0; i < job.chats.length; i++) {
+        if (!(await run.gate.checkpoint())) break;
+        const chat = job.chats[i];
+        run.chatIndex = i + 1;
+        run.chatName = chat.name;
+        run.phase = 'scanning';
+        run.done = 0;
+        run.total = 0;
+        broadcastState();
+        if (job.chats.length > 1) log(`Chat ${i + 1}/${job.chats.length}: ${chat.name}`);
+
+        let items;
+        if (Array.isArray(chat.pending)) {
+          items = await resolvePendingItems(chat.pending);
+        } else {
+          const msgs = await fetchMediaMessages({
+            chatId: chat.chatId, types: opts.types, from: opts.from, to: opts.to,
+            gate: run.gate, ...scanLimits(opts.pack)
+          });
+          // A scan cut short by Stop is incomplete, so leave this chat
+          // unscanned in the queue and let a resumed run scan it again.
+          if (run.gate.stopped) break;
+          items = msgs.map((m, idx) => ({ m, index: idx + 1 }));
+          await tracker.setPending(chat.chatId, items.map(it => [msgIdOf(it.m), it.index]));
+        }
+        if (run.gate.stopped) break;
+        if (!items.length) {
+          log('No media found for the selected filters.');
+          continue;
+        }
+
+        run.phase = 'downloading';
+        broadcastState();
+        await downloadChat({ chat, items, opts, run, tracker, seenRun });
+      }
+
+      if (run.gate.stopped) status = 'stopped';
+    } catch (e) {
+      status = 'failed';
+      log('Download error: ' + (e?.message || e));
+    }
+
+    const s = run.stats;
+    try {
+      if (status === 'complete') await tracker.clear();
+      else await tracker.flush();
+      await rpc('history:add', {
+        entry: {
+          at: Date.now(),
+          chats: job.chats.map(c => c.name),
+          status,
+          ...s,
+          zip: opts.pack.saveAsZip,
+          durationMs: Date.now() - run.startedAt
+        }
+      });
+    } catch (e) {
+      log('Could not record this run: ' + (e?.message || e));
+    }
+
+    const parts = [`${s.saved} saved`];
+    if (opts.behavior.verify) parts.push(`${s.verified} verified`);
+    if (s.duplicates) parts.push(`${s.duplicates} duplicate(s) skipped`);
+    if (s.skippedSeen) parts.push(`${s.skippedSeen} downloaded before`);
+    if (s.failed) parts.push(`${s.failed} failed`);
+    log(`${status === 'stopped' ? 'Stopped' : 'Done'}. ${parts.join(', ')} (${LIB.formatBytes(s.bytes)}).`);
+    if (status !== 'complete') log('The remaining files are queued. Open the popup and click Resume to continue.');
+
+    endRun();
+    return { count: s.saved, chats: job.chats.length, status, stats: { ...s } };
+  }
+
+  function newJob(chats, opts) {
+    return {
+      v: 1,
+      id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: Date.now(),
+      opts: persistableOpts(opts),
+      chats
+    };
+  }
+
+  async function chatNameMap() {
+    const chats = await listChats();
+    return new Map(chats.map(c => [c.id, c.name]));
+  }
+
+  function rangeFromDates(dateFrom, dateTo) {
+    let from = dateFrom ? dayRangeToEpochSeconds(dateFrom).start : undefined;
+    let to = dateTo ? dayRangeToEpochSeconds(dateTo).end : undefined;
+    if (from != null && to != null && from > to) {
+      // Swapped inputs: use the range the user meant.
+      from = dayRangeToEpochSeconds(dateTo).start;
+      to = dayRangeToEpochSeconds(dateFrom).end;
+    }
+    return { from, to };
+  }
+
+  // Starts a download from popup input. With `selection` (chatId -> ids from
+  // the last scan) only those files are saved.
+  async function startDownload(payload) {
+    const { chatIds, types, dateFrom, dateTo, naming, pack, behavior, selection } = payload || {};
+    const opts = normalizeOpts({ types, naming, pack, behavior, ...rangeFromDates(dateFrom, dateTo) });
+    const names = await chatNameMap();
+
+    let chats;
+    if (selection && typeof selection === 'object') {
+      chats = Object.entries(selection)
+        .filter(([, ids]) => Array.isArray(ids) && ids.length)
+        .map(([chatId, ids]) => ({
+          chatId,
+          name: names.get(chatId) || chatId,
+          pending: ids.map(id => [id, lastScan?.byId.get(id)?.index || 0])
+        }));
+    } else {
+      const ids = Array.isArray(chatIds) ? chatIds.filter(Boolean) : [];
+      chats = ids.map(chatId => ({ chatId, name: names.get(chatId) || chatId, pending: null }));
+    }
+
+    if (!chats.length) throw new Error('No chat or file selected');
+    return runDownload({ job: newJob(chats, opts), opts });
+  }
+
+  async function continueJob({ job, zipPassword }) {
+    if (!job || !Array.isArray(job.chats)) throw new Error('No saved queue to resume');
+    if (job.opts?.pack?.encrypted && !zipPassword) {
+      throw new Error('This queue saves to a password-protected ZIP. Enter the password, then resume.');
+    }
+    const opts = normalizeOpts({ ...job.opts, pack: { ...job.opts?.pack, zipPassword: zipPassword || '' } });
+    log('Resuming the saved queue...');
+    return runDownload({ job, opts });
+  }
+
+  // --- Scan for preview ("Pick files") ---------------------------------------------
+  async function scanForPreview(payload) {
+    const run = beginRun('scanning');
+    if (!run) throw new Error('A download is already running. Pause or stop it first.');
+
+    try {
+      await ensureReady();
+      const { chatIds, types, dateFrom, dateTo, pack } = payload || {};
+      const opts = normalizeOpts({ types, pack, ...rangeFromDates(dateFrom, dateTo) });
+      const ids = Array.isArray(chatIds) ? chatIds.filter(Boolean) : [];
+      const names = await chatNameMap();
+
+      const byId = new Map();
+      const items = [];
+      run.chatCount = ids.length;
+      for (let i = 0; i < ids.length && !run.gate.stopped; i++) {
+        const chatId = ids[i];
+        run.chatIndex = i + 1;
+        run.chatName = names.get(chatId) || chatId;
+        broadcastState();
+        const msgs = await fetchMediaMessages({
+          chatId, types: opts.types, from: opts.from, to: opts.to, gate: run.gate, ...scanLimits(opts.pack)
+        });
+        msgs.forEach((m, idx) => {
+          const id = msgIdOf(m);
+          if (!id || byId.has(id)) return;
+          byId.set(id, { m, index: idx + 1, chatId });
+          items.push({ m, chatId, chatName: run.chatName });
+        });
+      }
+
+      const seen = new Set();
+      if (items.length) {
+        const res = await rpc('seen:filter', { keys: items.map(it => seenKeyOf(it.m)) });
+        if (res?.ok) (res.keys || []).forEach(k => seen.add(k));
+      }
+
+      const hashes = new Set();
+      const out = items.map((it, i) => {
+        const m = it.m;
+        const h = filehashOf(m);
+        const nh = h ? LIB.normalizeBase64(h) : '';
+        const dup = !!nh && hashes.has(nh);
+        if (nh) hashes.add(nh);
+        return {
+          id: msgIdOf(m),
+          chatId: it.chatId,
+          chatName: it.chatName,
+          kind: kindOf(m) === 'ptt' ? 'audio' : kindOf(m),
+          ts: tsOf(m),
+          size: declaredSizeOf(m),
+          name: String(originalNameOf(m) || '').slice(0, 120),
+          caption: captionOf(m).slice(0, 120),
+          thumb: i < PREVIEW_THUMB_LIMIT ? thumbnailOf(m) : '',
+          dup,
+          seen: seen.has(seenKeyOf(m))
+        };
+      });
+
+      lastScan = { byId };
+      log(`Found ${out.length} file(s). Pick the ones you want, then click Download selected.`);
+      return { items: out, stopped: run.gate.stopped };
+    } finally {
+      endRun();
+    }
   }
 
   // --- Command handler (popup -> content.js -> here) ---
+  const reply = (cmd, payload) => window.postMessage({ __from: 'wamd:inpage', type: 'inpage:resp', cmd, payload }, '*');
+  const replyError = (cmd, error) => window.postMessage({ __from: 'wamd:inpage', type: 'inpage:error', cmd, error }, '*');
+
   window.addEventListener('message', async (ev) => {
+    if (ev.source !== window) return;
     const { data } = ev;
     if (!data || data.__from !== 'wamd:inpage' || data.type !== 'popup:cmd') return;
 
     const { cmd, payload } = data;
 
     try {
-      if (cmd === 'listChats') {
-        const list = await listChats();
-        window.postMessage({ __from: 'wamd:inpage', type: 'inpage:resp', cmd, payload: list }, '*');
-        return;
-      }
-
-      if (cmd === 'getStats') {
-        const { selectedChatId } = payload || {};
-        if (!selectedChatId) {
-          window.postMessage({ __from: 'wamd:inpage', type: 'inpage:error', cmd, error: 'Missing selectedChatId' }, '*');
+      switch (cmd) {
+        case 'listChats':
+          reply(cmd, await listChats());
           return;
-        }
-        const stats = await getChatStats(selectedChatId);
-        window.postMessage({ __from: 'wamd:inpage', type: 'inpage:resp', cmd, payload: stats }, '*');
-        return;
-      }
 
-      if (cmd === 'loadMore') {
-        const { selectedChatId } = payload || {};
-        if (!selectedChatId) {
-          window.postMessage({ __from: 'wamd:inpage', type: 'inpage:error', cmd, error: 'Missing selectedChatId' }, '*');
-          return;
-        }
-        const result = await loadMoreMessages(selectedChatId);
-        window.postMessage({ __from: 'wamd:inpage', type: 'inpage:resp', cmd, payload: result }, '*');
-        return;
-      }
-
-      if (cmd === 'download') {
-        const { chatIds, types, dateFrom, dateTo, naming, pack } = payload || {};
-        const ids = Array.isArray(chatIds) ? chatIds.filter(Boolean) : [];
-
-        if (!ids.length) {
-          window.postMessage({ __from: 'wamd:inpage', type: 'inpage:error', cmd, error: 'No chat selected' }, '*');
+        case 'getStats': {
+          const { selectedChatId } = payload || {};
+          if (!selectedChatId) return replyError(cmd, 'Missing selectedChatId');
+          reply(cmd, await getChatStats(selectedChatId));
           return;
         }
 
-        // Two runs over the same chat would fight over the same media and
-        // double the load on WhatsApp's servers, which is enough to push
-        // large videos past their download timeout.
-        if (downloadInProgress) {
-          log('A download is already running. Wait for it to finish.');
+        case 'loadMore': {
+          const { selectedChatId } = payload || {};
+          if (!selectedChatId) return replyError(cmd, 'Missing selectedChatId');
+          reply(cmd, await loadMoreMessages(selectedChatId));
           return;
         }
-        downloadInProgress = true;
 
-        try {
-          const chats = await listChats();
-          const map = new Map(chats.map(c => [c.id, c.name]));
+        case 'status':
+          reply(cmd, runSnapshot());
+          return;
 
-          const from = dateFrom ? dayRangeToEpochSeconds(dateFrom).start : undefined;
-          const to = dateTo ? dayRangeToEpochSeconds(dateTo).end : undefined;
+        case 'pause':
+          if (activeRun) { activeRun.gate.pause(); log('Paused. Files already in progress will finish first.'); }
+          broadcastState();
+          return;
 
-          let totalCount = 0;
-          for (let i = 0; i < ids.length; i++) {
-            const chatId = ids[i];
-            const chatName = map.get(chatId) || chatId;
-            if (ids.length > 1) log(`Chat ${i + 1}/${ids.length}: ${chatName}`);
+        case 'unpause':
+          if (activeRun) { activeRun.gate.resume(); log('Resumed.'); }
+          broadcastState();
+          return;
 
-            const res = await downloadMessages({ chatId, chatsFriendlyMap: map, types, from, to, naming, pack });
-            totalCount += res?.count || 0;
-          }
+        case 'stop':
+          if (activeRun) { activeRun.gate.stop(); log('Stopping after the files in progress...'); }
+          broadcastState();
+          return;
 
-          window.postMessage({
-            __from: 'wamd:inpage', type: 'inpage:resp', cmd,
-            payload: { count: totalCount, chats: ids.length }
-          }, '*');
-        } finally {
-          downloadInProgress = false;
+        case 'scan':
+          reply(cmd, await scanForPreview(payload));
+          return;
+
+        case 'download': {
+          const res = await startDownload(payload);
+          if (res) reply(cmd, res);
+          return;
         }
-        return;
-      }
 
-      window.postMessage({ __from: 'wamd:inpage', type: 'inpage:error', cmd, error: 'Unknown cmd' }, '*');
+        case 'continueJob': {
+          const res = await continueJob(payload || {});
+          if (res) reply('download', res);
+          return;
+        }
+
+        default:
+          replyError(cmd, 'Unknown cmd');
+      }
     } catch (e) {
-      window.postMessage({ __from: 'wamd:inpage', type: 'inpage:error', cmd, error: String(e?.message || e) }, '*');
+      replyError(cmd, String(e?.message || e));
     }
   });
 
@@ -1180,28 +1725,14 @@
   // without going through content.js at all.
   window.__WAMD_DIRECT_CMD = async (cmd, payload) => {
     try {
-      if (cmd === 'listChats') {
-        return { ok: true, data: await listChats() };
-      }
-
+      if (cmd === 'listChats') return { ok: true, data: await listChats() };
       if (cmd === 'download') {
-        const { chatIds, selectedChatId, types, dateFrom, dateTo, naming, pack } = payload || {};
-        const ids = Array.isArray(chatIds) ? chatIds.filter(Boolean) : (selectedChatId ? [selectedChatId] : []);
-        if (!ids.length) return { ok: false, error: 'Missing chatIds' };
-
-        const chats = await listChats();
-        const map = new Map(chats.map(c => [c.id, c.name]));
-        const from = dateFrom ? dayRangeToEpochSeconds(dateFrom).start : undefined;
-        const to = dateTo ? dayRangeToEpochSeconds(dateTo).end : undefined;
-
-        let totalCount = 0;
-        for (const chatId of ids) {
-          const res = await downloadMessages({ chatId, chatsFriendlyMap: map, types, from, to, naming, pack });
-          totalCount += res?.count || 0;
-        }
-        return { ok: true, data: { count: totalCount, chats: ids.length } };
+        const p = { ...(payload || {}) };
+        if (!p.chatIds && p.selectedChatId) p.chatIds = [p.selectedChatId];
+        const res = await startDownload(p);
+        return res ? { ok: true, data: res } : { ok: false, error: 'A download is already running' };
       }
-
+      if (cmd === 'status') return { ok: true, data: runSnapshot() };
       return { ok: false, error: 'Unknown cmd' };
     } catch (e) {
       return { ok: false, error: String(e?.message || e) };
