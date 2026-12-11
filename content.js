@@ -16,37 +16,33 @@
     const { data } = ev;
     if (!data || data.__from !== 'wamd:inpage') return;
 
-    // Downloads need an ACK routed back to the page so app.js knows whether
-    // chrome.downloads.download() succeeded.
-    if (data.type === 'wa:download') {
+    // Saves and storage requests go to background.js and need an answer
+    // routed back to the page, matched by id.
+    if (data.type === 'wa:download' || data.type === 'wa:rpc') {
+      const reply = (res) => {
+        try {
+          window.postMessage({ __from: 'wamd:content', type: 'wa:rpc:ack', id: data.id, res }, '*');
+        } catch {}
+      };
+      const message = data.type === 'wa:download'
+        ? { type: 'wa:download', payload: data.payload }
+        : { type: 'wa:rpc', op: data.op, args: data.args };
       try {
-        chrome.runtime.sendMessage(
-          { type: 'wa:download', payload: data.payload },
-          (res) => {
-            try {
-              window.postMessage({
-                __from: 'wamd:content',
-                type: 'wa:download:ack',
-                id: data.id,
-                res: res || { ok: false, error: chrome.runtime.lastError?.message || 'no response' }
-              }, '*');
-            } catch {}
-          }
-        );
+        chrome.runtime.sendMessage(message, (res) => {
+          reply(res || { ok: false, error: chrome.runtime.lastError?.message || 'no response' });
+        });
       } catch (e) {
-        window.postMessage({
-          __from: 'wamd:content',
-          type: 'wa:download:ack',
-          id: data.id,
-          res: { ok: false, error: String(e) }
-        }, '*');
+        reply({ ok: false, error: String(e) });
       }
       return; // don't also forward this as a generic message
     }
 
     // Generic forwarding (logs, progress updates, command responses, etc.)
+    // Rejects when the popup is closed and nothing is listening; that is
+    // expected, so swallow it instead of logging an uncaught rejection.
     try {
-      chrome.runtime.sendMessage({ __from: 'wamd:content', payload: data });
+      const pending = chrome.runtime.sendMessage({ __from: 'wamd:content', payload: data });
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
     } catch {}
   });
 

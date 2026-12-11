@@ -31,6 +31,26 @@ Built by [Jstarzz](https://github.com/Jstarzz). A star on the
   lands in the Downloads root as `<Chat Name>_media.zip`.
 - Progress reporting, a bounded log panel so a large batch does not bog down
   the popup, and "All types" / "Videos only" filter buttons.
+- **Pick files:** scan first, then choose individual files from a thumbnail
+  grid instead of taking everything.
+- **Pause, resume and stop.** The queue is saved as it goes, so if the tab or
+  browser closes mid-run the popup offers to pick up where it left off.
+- **Skips duplicates** (the same file forwarded several times) and, if you
+  want, **anything you already downloaded** in an earlier run. Handy for
+  incremental backups.
+- **Verified downloads:** every file is checked against the SHA-256 that
+  WhatsApp recorded when it was sent, and loose files are checked again on
+  disk once the browser finishes writing them. ZIPs are read back before
+  they are saved.
+- **Dates kept:** WhatsApp strips EXIF from photos, so WhatSave writes the
+  sent date back into JPEGs (existing EXIF is never overwritten). ZIP
+  entries carry the message date as their modified time.
+- **Streaming ZIPs:** files go into the archive one at a time instead of all
+  being held in memory, and a new part starts every ~1 GB.
+- **Password-protected ZIPs** with AES-256, or the older standard
+  encryption when the archive has to open in the built-in Windows or macOS
+  tools.
+- **History** of past runs in the popup.
 
 ## How it works
 
@@ -41,11 +61,18 @@ Built by [Jstarzz](https://github.com/Jstarzz). A star on the
   license (Apache-2.0 at the time of writing), keep its copyright notice
   intact and check its repo for the current terms before redistributing this
   extension.
+- `inpage/vendor/zip-core.min.js` is [zip.js](https://github.com/gildas-lormeau/zip.js)
+  v2.25.1 (BSD-3-Clause, license in `inpage/vendor/LICENSE-zip.js.txt`),
+  bundled unmodified. It writes the streaming and encrypted ZIPs.
+- `inpage/lib.js` holds small pure helpers (EXIF stamping, hashing, the
+  pause gate). They are unit tested with `npm test` (Node 20+).
 - `inpage/app.js` runs in the page's main world, uses `wa-js` to list chats,
   scan chats for media messages, and download each one's underlying blob.
 - `content.js` bridges page and extension messages.
 - `background.js` is the MV3 service worker. It is the only place that
-  actually calls `chrome.downloads.download()`.
+  actually calls `chrome.downloads.download()`, and it owns everything kept
+  in `chrome.storage.local` (history, the saved queue, and the list of files
+  already downloaded).
 - `popup.html` / `popup.js` / `popup.css` are the toolbar UI.
 
 ## Installing it unpacked
@@ -91,8 +118,11 @@ Upload that ZIP to each store.
 2. Optionally set a date range, pick media types, and adjust naming options.
 3. Optionally use **Load More Messages** first, for a single chat, if you
    need media further back than WhatsApp Web has already loaded locally.
-4. Click **Download all**. Files save individually, or as one ZIP per chat
-   if **Save as single ZIP** is checked.
+4. Click **Download all**, or **Pick files** to choose from a preview first.
+   Files save individually, or as one ZIP per chat if **Save as single ZIP**
+   is checked.
+5. Use **Pause** or **Stop** at any time. A stopped or interrupted run shows
+   a **Resume** banner the next time you open the popup.
 
 ## Notes and limits
 
@@ -108,14 +138,23 @@ Upload that ZIP to each store.
 - Very large batches will still take a while. Media has to be decrypted and
   fetched one file at a time from WhatsApp's side, the parallel-download
   setting only controls how many of those requests are in flight together.
+- Files over 32 MB, and ZIPs, are saved by the page itself because they are
+  too big for the extension's message channel. They land in the Downloads
+  root instead of the chat folder. If a ZIP splits into several parts the
+  browser may ask once to allow multiple downloads.
+- Stopping a ZIP run saves what has been added so far. Resuming puts the
+  rest into a new ZIP.
 - This project is not affiliated with, endorsed by, or associated with
   WhatsApp or Meta.
 
 ## Privacy
 
-Nothing is collected, stored, or transmitted anywhere. See `PRIVACY.md`.
+Nothing is collected or transmitted anywhere. History and the list of
+already downloaded files stay in your browser's local extension storage.
+See `PRIVACY.md`.
 
 ## License
 
 MIT for the code in this repository (see `LICENSE`). The bundled `wa-js`
-vendor file remains under its own upstream license, see the note above.
+and zip.js vendor files remain under their own upstream licenses, see the
+notes above.
